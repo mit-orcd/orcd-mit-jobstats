@@ -10,6 +10,7 @@ Python 3.6+ stdlib only.
 """
 
 import errno
+import fnmatch
 import json
 import logging
 import os
@@ -37,7 +38,12 @@ NODE_SUFFIX = ".inband"
 # no exporters are deployed to them and they are removed from the Prometheus
 # target files. Every other node is eligible, including nodes with no
 # features at all. Both scripts accept --exclude-feature (repeatable) to
-# override.
+# override. Names may be shell-style patterns (e.g. "ubuntu*").
+#
+# Nodes that only need to be left out of the deployment from the admin
+# node, but stay regular Prometheus targets (e.g. Ubuntu nodes, whose
+# exporters are installed by a different process), do not belong here:
+# see NO_DEPLOY_FEATURES in deploy_exporters.py.
 EXCLUDED_FEATURES = ["centos7"]
 
 # Slurm node states (scontrol State=, '+'-separated flags) that mean
@@ -118,23 +124,29 @@ def get_slurm_nodes(exclude_re=None, ssh_host=None):
     return sorted(nodes), sorted(gpu_nodes), states, features
 
 
-def excluded_features(cli_features):
-    """Return the set of excluded features (lower case): the --exclude-feature
-    values if any were given, else EXCLUDED_FEATURES. Empty names are
-    dropped, so --exclude-feature '' excludes nothing."""
-    names = EXCLUDED_FEATURES if cli_features is None else cli_features
+def excluded_features(cli_features, default=None):
+    """Return the set of excluded features (lower case): the command line
+    values (--exclude-feature) if any were given, else default
+    (EXCLUDED_FEATURES if not given). Empty names are dropped, so
+    --exclude-feature '' excludes nothing."""
+    if default is None:
+        default = EXCLUDED_FEATURES
+    names = default if cli_features is None else cli_features
     return {f.lower() for f in names if f}
 
 
 def split_by_features(nodes, node_features, excluded):
     """Return (eligible, excluded_nodes) lists, keeping node order. A node
-    is excluded if it has any of the excluded features (compared without
-    regard to case). Nodes with no features are eligible."""
+    is excluded if any of its features matches any of the excluded ones,
+    which may be shell-style patterns (e.g. 'ubuntu*'); the match ignores
+    case. Nodes with no features are eligible."""
     excluded = {f.lower() for f in excluded}
     keep, skip = [], []
     for n in nodes:
         features = {f.lower() for f in node_features.get(n, set())}
-        (skip if features & excluded else keep).append(n)
+        matched = any(fnmatch.fnmatchcase(f, pattern)
+                      for f in features for pattern in excluded)
+        (skip if matched else keep).append(n)
     return keep, skip
 
 

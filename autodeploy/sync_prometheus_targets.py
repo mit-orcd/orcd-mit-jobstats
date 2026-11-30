@@ -17,7 +17,9 @@ On each run:
      over ssh with --slurm-ssh), which have GPUs (gpu GRES), and their
      features. Nodes with an excluded feature (default centos7, see
      --exclude-feature) are not eligible to be targets; every other node
-     is, including nodes with no features.
+     is, including nodes with no features and nodes the admin node does
+     not deploy to (Ubuntu nodes, whose exporters are installed by a
+     different process).
   2. ADD: for every eligible node missing from a targets file, probes
      http://<node>.inband:<port>/metrics and appends the node only if the
      exporter answers. Nodes where the exporter was never deployed
@@ -63,6 +65,7 @@ MAX_REMOVE = 20
 NODE_NAME_PATTERN = r"^node\d"
 
 TARGET_LINE_RE = re.compile(r"^(\s*-\s*)['\"]?([^'\":\s]+):(\d+)['\"]?\s*$")
+TARGETS_KEY_RE = re.compile(r"^\s*(-\s*)?targets:\s*$")
 DEFAULT_INDENT = "     - "
 
 log = ec.log
@@ -105,6 +108,13 @@ def update_lines(lines, add_nodes, remove_nodes, entries, port):
             indent, last_idx = m.group(1), i
     new_lines = ["%s'%s'\n" % (indent, ec.target_address(n, port)) for n in add_nodes]
     if last_idx is None:
+        # No target line left: add right below "targets:", not at the end of
+        # the file, where a labels: block may follow.
+        for i, line in enumerate(kept):
+            if TARGETS_KEY_RE.match(line):
+                if not line.endswith("\n"):
+                    kept[i] += "\n"
+                return kept[: i + 1] + new_lines + kept[i + 1:]
         if kept and not kept[-1].endswith("\n"):
             kept[-1] += "\n"
         return kept + new_lines

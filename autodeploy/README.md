@@ -52,9 +52,19 @@ Each run (4x daily by default):
 1. Lists all Slurm nodes and leaves out those with the Slurm node feature
    `centos7` (`sinfo -o "%N %f"`; `EXCLUDED_FEATURES`, or `--exclude-feature`,
    repeatable to exclude several, e.g.
-   `--exclude-feature centos7 --exclude-feature ubuntu22`). They are skipped
-   without being contacted. Every other node is eligible, including nodes
-   with no features at all. The match ignores case.
+   `--exclude-feature centos7 --exclude-feature sles15`). They are skipped
+   without being contacted.
+
+   Ubuntu nodes (feature `ubuntu22`, `ubuntu24`, or any other feature
+   matching `ubuntu*`; `NO_DEPLOY_FEATURES`, or `--no-deploy-feature`,
+   repeatable) are skipped the same way: their exporters are installed by
+   a different process, so this script never deploys to them, verifies
+   them, or contacts them. This applies to admin001 only — on core025
+   they are regular nodes and are added to the targets files once their
+   exporters answer.
+
+   Every other node is eligible, including nodes with no features at all.
+   Feature names may be shell-style patterns; the match ignores case.
 2. Drops nodes that are no longer in Slurm from the deployment state, so
    a node re-added later under the same name gets deployed again.
 3. For each exporter, takes nodes not yet marked deployed and probes the
@@ -135,7 +145,9 @@ locally:
 
 1. Lists all Slurm nodes. Nodes with the feature `centos7` (same rule and
    `--exclude-feature` option as on admin001) are not eligible to be
-   targets; every other node is.
+   targets; every other node is. That includes Ubuntu nodes (`ubuntu22`,
+   `ubuntu24`): admin001 does not deploy to them, but they are handled
+   here like any other node, on the same ports.
 2. **Add**: for each eligible node missing from a targets file (GPU nodes only
    for `gpu_targets.yml`), probes the exporter port and appends
    `'<node>.inband:<port>'` only if the exporter answers. New nodes appear
@@ -255,7 +267,8 @@ vcore001 over ssh. To switch:
 # admin001
 deploy_exporters.py --dry-run                # show what would be deployed
 deploy_exporters.py --exclude '^testnode'    # skip nodes by regex
-deploy_exporters.py --exclude-feature centos7 --exclude-feature ubuntu22   # excluded features
+deploy_exporters.py --exclude-feature centos7 --exclude-feature sles15   # excluded features
+deploy_exporters.py --no-deploy-feature 'ubuntu*' --no-deploy-feature debian12   # deployed by another process
 deploy_exporters.py --max-load-ratio 2.0     # allow busier nodes
 systemctl start exporter-deploy.service; journalctl -u exporter-deploy.service
 deploy_exporters.py --verify --dry-run       # re-check deployed nodes, show what would be redeployed
@@ -286,6 +299,10 @@ systemctl start prometheus-targets-sync.service; journalctl -u prometheus-target
   node that is down and is skipped.
 - A node that loses its GPU GRES but stays in Slurm is not removed from
   `gpu_targets.yml`; only nodes that leave Slurm entirely are removed.
+- Do not put `ubuntu*` in `--exclude-feature` / `EXCLUDED_FEATURES`: that
+  list is shared with core025, where it would remove the Ubuntu nodes from
+  the targets files. Use `--no-deploy-feature` / `NO_DEPLOY_FEATURES`,
+  which only affects admin001.
 - `--exclude` on core025 means: never add matching nodes, and never
   remove their existing entries.
 - GPU detection relies on `Gres=gpu:...` in slurm.conf. A new GPU node

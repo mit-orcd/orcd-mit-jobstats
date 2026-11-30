@@ -11,7 +11,9 @@ On each run:
   1. Lists all nodes defined in Slurm (`scontrol -o show node`) and which
      of them have GPUs (gpu GRES). Nodes with an excluded Slurm feature
      (default centos7, see --exclude-feature) are skipped without being
-     contacted; every other node is eligible.
+     contacted, and so are nodes whose exporters are installed by a
+     different process (default feature ubuntu*, e.g. ubuntu22/ubuntu24,
+     see --no-deploy-feature); every other node is eligible.
   2. Forgets nodes that are no longer in Slurm from the deployment state,
      so a node re-added later under the same name is deployed again.
   3. For each exporter (cgroup + node on all nodes, nvidia-gpu on GPU
@@ -61,6 +63,14 @@ import exporter_common as ec
 STATE_FILE = "/var/lib/exporter-deploy/state.json"
 
 CLUSH_OPTS = ["-o", "-oConnectTimeout=3"]
+
+# Nodes with any of these Slurm node features (shell-style patterns, case
+# ignored) get their exporters from a different deployment process: this
+# script never deploys to them, verifies them or contacts them. Unlike
+# ec.EXCLUDED_FEATURES this applies only here - on the Prometheus server
+# they are regular nodes and become targets once their exporters answer.
+# Overridable with --no-deploy-feature (repeatable).
+NO_DEPLOY_FEATURES = ["ubuntu*"]
 
 # --verify: if more than this many nodes look like they lost an exporter in
 # one run, redeploy none of them. That many at once points to a network or
@@ -232,6 +242,13 @@ def main():
                         help="don't deploy to nodes with this Slurm feature; "
                              "repeat to exclude several, '' to exclude none "
                              "(default: %s)" % ",".join(ec.EXCLUDED_FEATURES))
+    parser.add_argument("--no-deploy-feature", dest="no_deploy_features",
+                        action="append", metavar="FEATURE", default=None,
+                        help="don't deploy to nodes with this Slurm feature "
+                             "because their exporters are installed by a "
+                             "different process; they stay regular Prometheus "
+                             "targets. Shell-style pattern; repeat for several, "
+                             "'' for none (default: %s)" % ",".join(NO_DEPLOY_FEATURES))
     parser.add_argument("--max-load-ratio", type=float, default=MAX_LOAD_RATIO,
                         help="skip deployment if load1 > CPUs * ratio "
                              "(default: %s)" % MAX_LOAD_RATIO)
@@ -285,6 +302,16 @@ def main():
         log.info("skipping %d node(s) with feature %s: %s", len(skipped),
                  "/".join(sorted(excluded_features)), ",".join(skipped))
     gpu_nodes, _ = ec.split_by_features(gpu_nodes, node_features, excluded_features)
+
+    # Nodes whose exporters are installed by a different process (Ubuntu).
+    no_deploy_features = ec.excluded_features(args.no_deploy_features, NO_DEPLOY_FEATURES)
+    slurm_nodes, elsewhere = ec.split_by_features(slurm_nodes, node_features,
+                                                  no_deploy_features)
+    if elsewhere:
+        log.info("skipping %d node(s) with feature %s (exporters are deployed "
+                 "by a different process): %s", len(elsewhere),
+                 "/".join(sorted(no_deploy_features)), ",".join(elsewhere))
+    gpu_nodes, _ = ec.split_by_features(gpu_nodes, node_features, no_deploy_features)
     log.info("%d node(s) eligible for deployment (%d with GPUs)",
              len(slurm_nodes), len(gpu_nodes))
 
