@@ -9,13 +9,16 @@ Used by:
 Python 3.6+ stdlib only.
 """
 
+import errno
 import json
 import logging
 import os
 import re
 import shlex
+import socket
 import subprocess
 import tempfile
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -147,24 +150,68 @@ def target_address(node, port):
     return "%s%s:%d" % (node, NODE_SUFFIX, port)
 
 
-def exporter_responds(node, port, timeout=5):
-    """True if http://<node><suffix>:<port>/metrics answers with HTTP 200."""
+# Results of probing an exporter port (probe_exporter_status).
+PROBE_UP = "up"                    # /metrics answered with HTTP 200
+PROBE_REFUSED = "refused"          # node is up, but nothing listens on the port
+PROBE_UNREACHABLE = "unreachable"  # no route to host / name not resolved: node is down
+PROBE_TIMEOUT = "timeout"          # no answer in time: node down, hung or overloaded
+PROBE_ERROR = "error"              # something answered, but not with HTTP 200
+
+_UNREACHABLE_ERRNOS = {errno.EHOSTUNREACH, errno.ENETUNREACH,
+                       errno.EHOSTDOWN, errno.ENETDOWN}
+
+# Exporters are probed directly, never through a proxy: with http_proxy set
+# in the environment the answer would describe the proxy, not the node.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def probe_exporter_status(node, port, timeout=5):
+    """Probe http://<node><suffix>:<port>/metrics and return one of the
+    PROBE_* results. PROBE_REFUSED is the only one that means "the node is
+    there but the exporter is not" (e.g. the node was rebuilt)."""
     url = "http://%s/metrics" % target_address(node, port)
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            return resp.status == 200
-    except Exception:
-        return False
+        with _DIRECT.open(url, timeout=timeout) as resp:
+            return PROBE_UP if resp.status == 200 else PROBE_ERROR
+    except urllib.error.HTTPError:
+        return PROBE_ERROR
+    except urllib.error.URLError as e:
+        reason = e.reason
+    except Exception as e:  # e.g. timeout or reset while reading the answer
+        reason = e
+    if isinstance(reason, ConnectionRefusedError):
+        return PROBE_REFUSED
+    if isinstance(reason, (socket.timeout, TimeoutError)):
+        return PROBE_TIMEOUT
+    if isinstance(reason, socket.gaierror):
+        return PROBE_UNREACHABLE
+    if isinstance(reason, OSError):
+        if reason.errno in _UNREACHABLE_ERRNOS:
+            return PROBE_UNREACHABLE
+        if reason.errno == errno.ETIMEDOUT:
+            return PROBE_TIMEOUT
+    return PROBE_ERROR
+
+
+def exporter_responds(node, port, timeout=5):
+    """True if http://<node><suffix>:<port>/metrics answers with HTTP 200."""
+    return probe_exporter_status(node, port, timeout) == PROBE_UP
+
+
+def probe_exporter_statuses(nodes, port, workers=32, timeout=5):
+    """Return {node: PROBE_* result} for the exporter on port."""
+    nodes = list(nodes)
+    if not nodes:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(workers, len(nodes))) as pool:
+        results = pool.map(lambda n: probe_exporter_status(n, port, timeout), nodes)
+    return dict(zip(nodes, results))
 
 
 def probe_exporters(nodes, port, workers=32, timeout=5):
     """Return the subset of nodes whose exporter on port responds."""
-    nodes = list(nodes)
-    if not nodes:
-        return set()
-    with ThreadPoolExecutor(max_workers=min(workers, len(nodes))) as pool:
-        results = pool.map(lambda n: exporter_responds(n, port, timeout), nodes)
-    return {n for n, ok in zip(nodes, results) if ok}
+    statuses = probe_exporter_statuses(nodes, port, workers, timeout)
+    return {n for n, status in statuses.items() if status == PROBE_UP}
 
 
 def load_json(path, default):

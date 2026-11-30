@@ -9,6 +9,7 @@ against the compute nodes:
 | Host | Service | Does |
 |------|---------|------|
 | **admin001** | `exporter-deploy.timer` → `deploy_exporters.py` | Deploys exporters to new nodes via clush + salt |
+| **admin001** | `exporter-verify.timer` → `deploy_exporters.py --verify` | Weekly: re-checks deployed nodes and redeploys exporters that went missing (e.g. a rebuilt node) |
 | **core025** (Prometheus) | `prometheus-targets-sync.timer` → `sync_prometheus_targets.py` | Adds new nodes to / removes departed nodes from the target files |
 
 The two services do not talk to each other. They are coupled only through
@@ -28,6 +29,7 @@ Files:
 
 - `exporter_common.py` — shared code (exporter list, Slurm query, port probe); install on both hosts
 - `deploy_exporters.py`, `exporter-deploy.service`, `exporter-deploy.timer` — admin001
+- `exporter-verify.service`, `exporter-verify.timer` — admin001, weekly `deploy_exporters.py --verify`
 - `sync_prometheus_targets.py`, `prometheus-targets-sync.service`, `prometheus-targets-sync.timer` — core025
 
 Exporters, ports, and salt states (defined in `exporter_common.py`):
@@ -81,10 +83,50 @@ Each run (4x daily by default):
    Failed nodes stay pending and are retried next run (salt states are
    idempotent).
 
+### Weekly verification: `deploy_exporters.py --verify`
+
+The steps above only look at nodes not yet recorded as deployed. A node
+that is rebuilt under the same name keeps its entry in the state file and
+in the targets files, so nothing would redeploy its exporters.
+`exporter-verify.timer` (Sunday 05:00) therefore runs the same script with
+`--verify`, which adds one step before step 3: it probes the exporter
+port of every node recorded as deployed and acts on the result:
+
+| Probe result | Meaning | Action |
+|--------------|---------|--------|
+| HTTP 200 | exporter is running | none |
+| connection refused | node is up, nothing listens on the port: exporter is gone | redeploy |
+| no route to host, name not resolved, timeout | node is down, unreachable or hung | skip |
+| answers, but not HTTP 200 | exporter is running but broken | warning in the log, no redeploy |
+
+A port that refuses the connection is probed a second time after 15
+seconds, so an exporter that was only restarting is left alone. Nodes to
+redeploy are dropped from the state and go through steps 4 and 5 in the
+same run, i.e. the same Slurm state / ssh / OS / load checks as a new
+node; a node that is not ready stays pending and is picked up by the
+regular 4x-daily run. Skipped nodes stay recorded as deployed and are
+checked again the next week.
+
+If more than `--max-redeploy` nodes (default 20) lost an exporter in one
+run, none of them is redeployed and the run fails: that many at once
+points to a network or firewall problem on admin001 rather than rebuilt
+nodes. Check the list in the log, then run
+`deploy_exporters.py --verify --force` if it is real. New nodes are still
+deployed in that case.
+
+The targets files on core025 need no change: the node's entries are still
+there, and Prometheus scrapes it again as soon as the exporters are back.
+
+The weekly and the regular runs share the state file. The script holds a
+lock (`/var/lib/exporter-deploy/state.json.lock`) while it runs, so a run
+that starts while another is going waits for it to finish.
+
 Requirements on admin001: python3 (stdlib only), `scontrol`, `clush` with
 passwordless ssh to compute nodes, `salt-call` on compute nodes, and HTTP
 access to the exporter ports. If HTTP to the nodes is blocked, use
-`--no-probe`; the state file is then the only record of deployed nodes.
+`--no-probe`; the state file is then the only record of deployed nodes,
+and `--verify` cannot be used. The ports are always probed directly, never
+through an `http_proxy` set in the environment.
 
 ## core025: `sync_prometheus_targets.py`
 
@@ -166,10 +208,11 @@ chmod +x /opt/exporter-autodeploy/deploy_exporters.py /opt/exporter-autodeploy/s
 **admin001:**
 
 ```bash
-cp exporter-deploy.service exporter-deploy.timer /etc/systemd/system/
+cp exporter-deploy.service exporter-deploy.timer \
+   exporter-verify.service exporter-verify.timer /etc/systemd/system/
 systemctl daemon-reload
 /opt/exporter-autodeploy/deploy_exporters.py --dry-run
-systemctl enable --now exporter-deploy.timer
+systemctl enable --now exporter-deploy.timer exporter-verify.timer
 ```
 
 **core025:**
@@ -215,6 +258,10 @@ deploy_exporters.py --exclude '^testnode'    # skip nodes by regex
 deploy_exporters.py --exclude-feature centos7 --exclude-feature ubuntu22   # excluded features
 deploy_exporters.py --max-load-ratio 2.0     # allow busier nodes
 systemctl start exporter-deploy.service; journalctl -u exporter-deploy.service
+deploy_exporters.py --verify --dry-run       # re-check deployed nodes, show what would be redeployed
+deploy_exporters.py --verify                 # ... and redeploy missing exporters now
+deploy_exporters.py --verify --force         # ... even if more than --max-redeploy nodes are affected
+systemctl start exporter-verify.service; journalctl -u exporter-verify.service
 
 # core025
 sync_prometheus_targets.py --dry-run         # show adds/removes, change nothing
@@ -228,10 +275,15 @@ systemctl start prometheus-targets-sync.service; journalctl -u prometheus-target
 
 ## Notes
 
-- To force a re-deploy on a node (e.g. after changing a salt state), stop
-  its exporter or delete it from `/var/lib/exporter-deploy/state.json`
-  **and** make sure its port no longer answers. Otherwise, apply salt
-  directly with clush — the automation only handles first-time deployment.
+- A rebuilt node gets its exporters back at the next weekly verification.
+  To fix it sooner, run `deploy_exporters.py --verify` on admin001.
+- To force a re-deploy on a node whose exporter still answers (e.g. after
+  changing a salt state), apply salt directly with clush. The automation
+  only deploys where the exporter port does not answer: it handles
+  first-time deployment and exporters that went missing, not upgrades.
+- The verification redeploys only when the port refuses the connection.
+  A node whose firewall drops or rejects the exporter port looks like a
+  node that is down and is skipped.
 - A node that loses its GPU GRES but stays in Slurm is not removed from
   `gpu_targets.yml`; only nodes that leave Slurm entirely are removed.
 - `--exclude` on core025 means: never add matching nodes, and never

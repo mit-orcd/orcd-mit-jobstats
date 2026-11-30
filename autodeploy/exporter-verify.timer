@@ -1,0 +1,11 @@
+[Unit]
+Description=Verify jobstats exporters on deployed Slurm nodes weekly
+
+[Timer]
+# Weekly, Sunday 05:00 (between the 02:00 and 08:00 exporter-deploy runs).
+OnCalendar=Sun *-*-* 05:00:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

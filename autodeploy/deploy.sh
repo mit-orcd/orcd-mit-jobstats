@@ -2,6 +2,8 @@
 #
 # Install the jobstats exporter automation from admin001:
 #   - admin001 (this host):  deploy_exporters.py + exporter-deploy.{service,timer}
+#                            (new nodes, 4x daily) and exporter-verify.{service,timer}
+#                            (weekly re-check of nodes already deployed)
 #   - Prometheus server:     sync_prometheus_targets.py + prometheus-targets-sync.{service,timer}
 #                            (installed remotely over ssh, default root@core025)
 #
@@ -28,7 +30,8 @@ SSH_OPTS=(-oConnectTimeout=10 -oBatchMode=yes)
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 LOCAL_FILES=(exporter_common.py deploy_exporters.py)
-LOCAL_UNITS=(exporter-deploy.service exporter-deploy.timer)
+LOCAL_UNITS=(exporter-deploy.service exporter-deploy.timer
+             exporter-verify.service exporter-verify.timer)
 REMOTE_FILES=(exporter_common.py sync_prometheus_targets.py)
 REMOTE_UNITS=(prometheus-targets-sync.service prometheus-targets-sync.timer)
 
@@ -111,9 +114,9 @@ deploy_local() {
     fi
 
     if [[ $ENABLE -eq 1 ]]; then
-        systemctl enable --now exporter-deploy.timer
-        log "exporter-deploy.timer enabled:"
-        systemctl list-timers exporter-deploy.timer --no-pager | sed -n '1,2p'
+        systemctl enable --now exporter-deploy.timer exporter-verify.timer
+        log "exporter-deploy.timer and exporter-verify.timer enabled:"
+        systemctl list-timers exporter-deploy.timer exporter-verify.timer --no-pager | sed -n '1,3p'
     fi
 }
 

@@ -1,0 +1,14 @@
+[Unit]
+Description=Verify jobstats exporters on deployed Slurm nodes, redeploy missing ones
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/exporter-autodeploy/deploy_exporters.py --verify
+# Runs on the admin node (admin001), same requirements as
+# exporter-deploy.service. The two share the state file; the script takes
+# a lock, so a run waits if the other one is still going.
+User=root
+StateDirectory=exporter-deploy
+TimeoutStartSec=60min
