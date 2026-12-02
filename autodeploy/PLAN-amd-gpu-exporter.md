@@ -1,6 +1,16 @@
 # Plan: AMD GPU exporter (MI355X and other AMD GPU nodes)
 
-Status: not started. Written 2026-11-25 as a note for later work.
+Status: written 2026-11-25 as a note for later work.
+
+Update 2026-12-02: instead of the AMD Device Metrics Exporter (decision 1),
+the repo now has its own exporter, `amd_gpu_exporter/`, modelled on the
+NVIDIA one: port 9445, NVIDIA labels, `amd_gpu_*` metric names. That
+settles decisions 3 and 4: AMD nodes stay in `gpu_targets.yml` (no new
+targets file or scrape job), and `jobstats.py` queries `nvidia_gpu_*` or
+`amd_gpu_*`. Steps 3 and 4 below are therefore done or not needed. Still
+open: a salt state for the exporter (step 1) and, in `autodeploy/`,
+telling AMD from NVIDIA GPU nodes so the NVIDIA salt state is not sent to
+AMD nodes that do not run the exporter yet (step 2, decisions 2 and 5).
 
 ## Goal
 

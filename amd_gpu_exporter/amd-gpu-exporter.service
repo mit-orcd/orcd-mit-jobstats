@@ -1,0 +1,16 @@
+[Unit]
+Description=Prometheus exporter for AMD GPUs (jobstats)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# The python3 that has the ROCm amdsmi package (the one amd-smi runs with).
+ExecStart=/usr/bin/python3 /opt/amd-gpu-exporter/amd_gpu_exporter.py
+# Root: AMD SMI reads /dev/kfd, /dev/dri and sysfs files (ECC, power) that
+# are not all readable by other users.
+User=root
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

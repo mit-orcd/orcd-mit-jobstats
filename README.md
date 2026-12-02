@@ -67,6 +67,15 @@ GPU_METRICS["SM"] = {"metric": "sm_util_percent",
 - In notes, the overall value of a metric with `"show_overall": True` is `self.gm_overall["<NAME>-util"]` (see the commented example in `config.py`).
 - The metrics are defined in the [upstream documentation](https://princetonuniversity.github.io/jobstats/setup/detailed_gpu_metrics/). Set `GPU_METRICS = {}` to turn the feature off.
 
+## AMD GPUs
+
+Jobs on AMD GPU nodes (e.g. MI355X) are read from the exporter in
+[`amd_gpu_exporter/`](amd_gpu_exporter/README.md). It publishes `amd_gpu_*`
+metrics with the labels of the NVIDIA exporter on the same port (9445), and
+every GPU query matches both `nvidia_gpu_*` and `amd_gpu_*` series. AMD jobs
+get GPU utilization, GPU memory and, of the detailed GPU metrics, Power and
+Temp; the NVIDIA-only metrics are left out of their report.
+
 ## Usage
 
 ```text
@@ -126,6 +135,8 @@ Intentional differences from upstream in the merged code:
 - **`jobstats.py`** — Slurm lookup, Prometheus queries, aggregation.
 - **`config.py`** — `PROM_SERVER`, `SLURM_ARCHIVE_CONF`, sampling period, GPU metrics, notes.
 - **`output_formatters.py`** — Human-readable report and note rendering.
+- **`amd_gpu_exporter/`** — Prometheus exporter for AMD GPUs and the Slurm prolog/epilog that record the job of each GPU.
+- **`autodeploy/`** — Deploys the exporters to Slurm nodes and keeps the Prometheus target files in sync.
 
 ## Requirements
 

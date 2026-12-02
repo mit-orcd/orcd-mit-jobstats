@@ -28,6 +28,18 @@ __version__ = "1.1.0+orcd"
 # number of seconds between measurements
 SAMPLING_PERIOD = c.SAMPLING_PERIOD
 
+# Detailed GPU metrics (NVML names) that the AMD GPU exporter
+# (amd_gpu_exporter/) also provides, with the same units. The others
+# (SM, tensor, NVLink, ...) have no AMD equivalent and are left out of the
+# report of an AMD GPU job.
+AMD_GPU_METRICS = {
+    "duty_cycle":             "amd_gpu_duty_cycle",
+    "memory_used_bytes":      "amd_gpu_memory_used_bytes",
+    "memory_total_bytes":     "amd_gpu_memory_total_bytes",
+    "temperature_celsius":    "amd_gpu_temperature_celsius",
+    "power_usage_milliwatts": "amd_gpu_power_usage_milliwatts",
+}
+
 # conversion factors
 SECONDS_PER_MINUTE = 60
 SECONDS_PER_HOUR = 3600
@@ -564,10 +576,13 @@ class Jobstats:
            series of the job over its run time. In expr each metric name must
            be followed by the placeholder <sel>. The series of the job are
            selected by the jobid label (GPU_EXPORTER_JOBID = True, fast) or
-           else by joining with nvidia_gpu_jobId (slow for long jobs)."""
+           else by joining with nvidia_gpu_jobId or amd_gpu_jobId (slow for
+           long jobs). The AMD exporter (amd_gpu_exporter/) uses the labels
+           of the NVIDIA one, so the join works for both."""
         if c.GPU_EXPORTER_JOBID:
             return op + "((" + expr.replace("<sel>", "{{jobid='{jobid}'}}") + ")[{diff}s:])"
-        return op + "(((" + expr.replace("<sel>", "") + ") and nvidia_gpu_jobId == {jobid})[{diff}s:])"
+        return op + "(((" + expr.replace("<sel>", "") + ") and " \
+                  + "(nvidia_gpu_jobId == {jobid} or amd_gpu_jobId == {jobid}))[{diff}s:])"
 
     def gpu_metric_query_string(self, metric: str, op: str) -> str:
         """Generate the Prometheus query string for the given metric and operation.
@@ -618,7 +633,10 @@ class Jobstats:
         # ">= 0" drops the samples that are NaN (none of these metrics can be
         # negative). The exporter now and then reports NaN for a metric and a
         # single NaN sample would turn the average over the whole job into NaN.
-        return Jobstats.gpu_query_string(op, metrics[metric] + "<sel> >= 0")
+        expr = metrics[metric] + "<sel> >= 0"
+        if c.GPU_METRICS_EXPORTER == "NVML" and metric in AMD_GPU_METRICS:
+            expr += " or " + AMD_GPU_METRICS[metric] + "<sel> >= 0"
+        return Jobstats.gpu_query_string(op, expr)
 
     # Query Prometheus for the job. With no arguments all of the metrics are
     # fetched, otherwise only the named ones (e.g., "used_memory", "cpus",
@@ -640,18 +658,24 @@ class Jobstats:
 
         # and now GPUs
         if self.gpus:
+            # A job has the GPUs of one vendor, so only one side of each "or" matches.
             if not args or "gpu_total_memory" in args:
                 self.get_data('gpu_total_memory',
-                              Jobstats.gpu_query_string("max_over_time", "nvidia_gpu_memory_total_bytes<sel>"))
+                              Jobstats.gpu_query_string("max_over_time",
+                                                        "nvidia_gpu_memory_total_bytes<sel> or "
+                                                        "amd_gpu_memory_total_bytes<sel>"))
             if not args or "gpu_used_memory" in args:
                 self.get_data('gpu_used_memory',
-                              Jobstats.gpu_query_string("max_over_time", "nvidia_gpu_memory_used_bytes<sel>"))
+                              Jobstats.gpu_query_string("max_over_time",
+                                                        "nvidia_gpu_memory_used_bytes<sel> or "
+                                                        "amd_gpu_memory_used_bytes<sel>"))
             if not args or "gpu_utilization" in args:
                 # MIG slices do not report a duty cycle so fall back to the graphics utilization
                 self.get_data('gpu_utilization',
                               Jobstats.gpu_query_string("avg_over_time",
                                                         "nvidia_gpu_duty_cycle<sel> or "
-                                                        "(nvidia_gpu_graphics_util_percent<sel> * 100)"))
+                                                        "(nvidia_gpu_graphics_util_percent<sel> * 100) or "
+                                                        "amd_gpu_duty_cycle<sel>"))
 
             # detailed GPU metrics
             if c.GPU_METRICS and c.GPU_METRICS_EXPORTER == "None":
