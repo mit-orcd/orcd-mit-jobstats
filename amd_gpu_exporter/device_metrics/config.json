@@ -1,0 +1,27 @@
+{
+  "ServerPort": 9446,
+  "GPUConfig": {
+    "Fields": [
+      "GPU_PROF_SIMD_UTILIZATION",
+      "GPU_PROF_OCCUPANCY_PERCENT",
+      "GPU_PROF_TENSOR_ACTIVE_PERCENT",
+      "GPU_PROF_SM_ACTIVE",
+      "GPU_PROF_GUI_UTIL_PERCENT",
+      "GPU_PROF_VALU_PIPE_ISSUE_UTIL",
+      "GPU_PROF_TOTAL_16_OPS",
+      "GPU_PROF_TOTAL_32_OPS",
+      "GPU_PROF_TOTAL_64_OPS"
+    ],
+    "Labels": [
+      "GPU_ID",
+      "JOB_ID",
+      "JOB_USER",
+      "JOB_PARTITION",
+      "CARD_MODEL",
+      "HOSTNAME"
+    ],
+    "ProfilerMetrics": {
+      "all": true
+    }
+  }
+}

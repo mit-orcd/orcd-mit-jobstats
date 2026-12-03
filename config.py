@@ -68,16 +68,19 @@ SLURM_ARCHIVE_CONF = "/home/systems/slurm/archive/etc/slurm"
 ##                                                                            ##
 ##  Per-GPU metrics beyond utilization and memory. They are collected by      ##
 ##  version 0.2.3+ of the NVIDIA GPU exporter (NVML) and only exist for       ##
-##  Hopper GPUs and later (e.g., H100, H200). A metric that is not found in   ##
-##  Prometheus for a job is left out of the report. Each metric adds one      ##
-##  Prometheus query per GPU job so remove the ones that are not wanted.      ##
+##  Hopper GPUs and later (e.g., H100, H200). For AMD GPUs some of them come  ##
+##  from amd_gpu_exporter/ and the AMD Device Metrics Exporter (see           ##
+##  AMD_GPU_METRICS in jobstats.py); NVLink is XGMI there. A metric that is   ##
+##  not found in Prometheus for a job is left out of the report. Each metric  ##
+##  adds one Prometheus query per GPU job so remove the ones not wanted.      ##
 ##                                                                            ##
 ##  metric:       sm_util_percent, sm_occupancy_percent,                      ##
 ##                any_tensor_util_percent, integer_util, fp16_util_percent,   ##
 ##                fp32_util_percent, fp64_util_percent, dram_bw_util_percent, ##
 ##                duty_cycle, memory_used_bytes, power_usage_milliwatts,      ##
 ##                temperature_celsius, pcie_rx_per_sec, pcie_tx_per_sec,      ##
-##                nvlink_total_rx_per_sec, nvlink_total_tx_per_sec            ##
+##                pcie_total_per_sec (AMD only), nvlink_total_rx_per_sec,     ##
+##                nvlink_total_tx_per_sec                                     ##
 ##  operation:    avg_over_time, max_over_time, min_over_time,                ##
 ##                stddev_over_time                                            ##
 ##  show_overall: add a meter to "Overall Utilization" (percentages only)     ##
@@ -165,6 +168,13 @@ GPU_METRICS["PCIe Sent"] = {"metric": "pcie_tx_per_sec",
                             "show_per_gpu": True,
                             "write_to_db": True,
                             "long_name": "Data Transmitted from GPU over PCIe"}
+# AMD GPUs only report the PCIe traffic of both directions together
+GPU_METRICS["PCIe Total"] = {"metric": "pcie_total_per_sec",
+                             "operation": "avg_over_time",
+                             "show_overall": False,
+                             "show_per_gpu": True,
+                             "write_to_db": True,
+                             "long_name": "Data sent and received by GPU over PCIe"}
 GPU_METRICS["NVLink Recv"] = {"metric": "nvlink_total_rx_per_sec",
                               "operation": "avg_over_time",
                               "show_overall": False,

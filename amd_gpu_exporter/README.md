@@ -30,6 +30,10 @@ Python file (Python 3.6+, stdlib + `amdsmi`).
   record which job uses which GPU. Same as upstream jobstats, but they also
   work on AMD nodes (see below), so they can replace the upstream ones on
   every GPU node.
+- `device_metrics/`, `slurm/*/amd_dme_helper.sh` — optional AMD Device
+  Metrics Exporter for the SM, occupancy and matrix core columns (see
+  [below](#amd-device-metrics-exporter-sm-occ-tc))
+- `benchmark/` — MI355X benchmark job and shared RVS install
 
 ## Metrics
 
@@ -48,12 +52,98 @@ Python file (Python 3.6+, stdlib + `amdsmi`).
 | `amd_gpu_last_error` | AMD SMI status | a call failed this scrape (not for "not supported") | `nvidia_gpu_last_error` |
 | `amd_gpu_num_devices`, `amd_gpu_up` | | number of GPUs; 0 if AMD SMI fails | `nvidia_gpu_num_devices` |
 | `amd_gpu_info{bdf,render_node,hip_id,...}` | 1 | identity of each GPU, for checking the index mapping | — |
+| `amd_gpu_pcie_total_per_sec` | bytes/s | PCIe bandwidth, both directions (driver reports whole GB/s) | `nvidia_gpu_pcie_rx/tx_per_sec` |
+| `amd_gpu_xgmi_rx_per_sec`, `amd_gpu_xgmi_tx_per_sec` | bytes/s | XGMI data read/written, all links, since the previous scrape | `nvidia_gpu_nvlink_total_rx/tx_per_sec` |
 
-`jobstats` uses duty cycle and memory for every AMD GPU job. Of the
-detailed GPU metrics in `config.py` (`GPU_METRICS`), only Power and Temp
-exist on AMD; the NVIDIA-only ones (SM, occupancy, tensor, FP, DRAM BW,
-PCIe, NVLink) are left out of an AMD job's report. PCIe and XGMI traffic
-are not exported yet.
+The XGMI rates appear from the second scrape on.
+
+## Detailed GPU metrics in jobstats
+
+`jobstats` uses duty cycle and memory for every AMD GPU job. The detailed
+GPU metrics of `config.py` (`GPU_METRICS`) come from:
+
+| Column | AMD source |
+|--------|------------|
+| SM | `gpu_prof_simd_utilization`: fraction of time the SIMDs were busy (Device Metrics Exporter) |
+| OCC | `gpu_prof_occupancy_percent` (Device Metrics Exporter) |
+| TC | `gpu_prof_tensor_active_percent`: matrix core (MFMA) utilization (Device Metrics Exporter) |
+| DRAM BW | `amd_gpu_memory_activity_percent` (this exporter) |
+| Power, Temp | this exporter |
+| PCIe Total | `amd_gpu_pcie_total_per_sec` (AMD only; AMD has no received/sent split) |
+| NVLink Recv/Sent | XGMI, `amd_gpu_xgmi_rx/tx_per_sec` |
+| INT, FP16, FP32, FP64 | not available yet (see below) |
+
+Columns without data for a job are left out of its report, so without the
+Device Metrics Exporter an AMD job shows DRAM BW, Power, Temp and the
+traffic table.
+
+### AMD Device Metrics Exporter (SM, OCC, TC)
+
+These come from hardware performance counters, which the AMD SMI library
+does not read. AMD's [Device Metrics Exporter](https://instinct.docs.amd.com/projects/device-metrics-exporter/en/latest/)
+reads them through rocprofiler when its profiler metrics are on. It runs
+next to this exporter, on port **9446**, and labels each GPU's series with
+the Slurm job (`job_id`, from AMD's own prolog/epilog).
+
+Caveats:
+
+- The hardware allows one profiler per GPU at a time. AMD advises turning
+  the profiler metrics off while users profile their applications
+  (`rocprofv3`, `rocprof-compute`); set `"ProfilerMetrics": {"all": false}`
+  in the config on such nodes (reloaded within a minute).
+- On MI355X (gfx950) the counters read 0 with builds before AMD's fix of
+  April 2026; check that `gpu_prof_simd_utilization` is above 0 under load.
+- `jobstats` takes the GPU of each series from `gpu_id` (the `amd-smi`
+  index). It matches `minor_number` when the render-node order equals the
+  `amd-smi` order, as on node6100-c1 (compare the exporter's startup log).
+
+Files in `device_metrics/` and `slurm/`:
+
+- `config.json` — only the profiler fields, port 9446, profiler on
+- `amd-device-metrics-exporter.service` — runs AMD's container with podman
+- `slurm/prolog.d/amd_dme_helper.sh`, `slurm/epilog.d/amd_dme_helper.sh` —
+  run AMD's Slurm scripts, only on nodes where `/var/run/exporter` exists,
+  so they can go into the `prolog.d`/`epilog.d` shared by all nodes
+
+Install on an AMD node, as root (podman; AMD also ships an Ubuntu package,
+`amdgpu-exporter`, which puts its Slurm scripts in
+`/usr/local/etc/metrics/slurm/`):
+
+```bash
+mkdir -p /etc/amd-device-metrics /db/amd-device-metrics
+cp device_metrics/config.json /etc/amd-device-metrics/
+R=https://raw.githubusercontent.com/ROCm/device-metrics-exporter/main/debian/usr/local/etc/metrics/slurm
+curl -fsSL -o /db/amd-device-metrics/slurm-prolog.sh $R/slurm-prolog.sh
+curl -fsSL -o /db/amd-device-metrics/slurm-epilog.sh $R/slurm-epilog.sh
+chmod 755 /db/amd-device-metrics/slurm-*.sh
+cp device_metrics/amd-device-metrics-exporter.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now amd-device-metrics-exporter
+curl -s localhost:9446/metrics | grep '^gpu_prof_' | head
+```
+
+Then put the two `amd_dme_helper.sh` scripts into the cluster's
+`prolog.d` and `epilog.d`, and add a scrape job on core025 (a separate
+targets file, so the target sync for `gpu_targets.yml` leaves it alone):
+
+```yaml
+  - job_name: amd_device_metrics
+    file_sd_configs:
+      - files: ['/db/prometheus/targets/amd_dme_targets.yml']
+```
+
+```yaml
+# /db/prometheus/targets/amd_dme_targets.yml
+- targets:
+    - 'node6100-c1.inband:9446'
+```
+
+### FP16, FP32, FP64 and INT
+
+AMD has no INT counterpart. For FP, the Device Metrics Exporter gives
+`gpu_prof_total_16_ops`, `_32_ops` and `_64_ops` (numbers of operations,
+not a percentage). The config exports them so their behaviour on MI355X
+can be checked; `jobstats` would then show them as a percentage of the
+GPU's peak rate.
 
 ## GPU index (`minor_number`)
 
@@ -138,6 +228,27 @@ node as deployed without running salt. An AMD node on RHEL/Rocky without
 this exporter would still be sent the NVIDIA salt state; a salt state for
 this exporter (and telling AMD from NVIDIA GPU nodes in `autodeploy/`) is
 still to be done. See `autodeploy/PLAN-amd-gpu-exporter.md`.
+
+## Benchmark
+
+`benchmark/mi355x_benchmark.sbatch` loads all GPUs of the job with AMD's
+tools: the ROCm Validation Suite MI355X configurations (`gst_single.conf`
+GEMM stress, `babel.conf` HBM bandwidth), or `hipblaslt-bench` FP8 GEMM when
+RVS is not installed. It doubles as an end-to-end test of this exporter and
+`jobstats`.
+
+ROCm Core (`/opt/rocm/core-10.2`) does not include RVS or `hipblaslt-bench`.
+`benchmark/install_rvs_shared.sh` installs AMD's RVS tarball once into a
+shared directory (default `/db/rocm/rvs/rvs-<version>`, plus a `current`
+link), which the sbatch script uses on every AMD node. Each node still needs
+ROCm Core 10.x and the `pciutils-libs` and `numactl-libs` RPMs.
+
+```
+benchmark/install_rvs_shared.sh                  # on a host with internet and /db
+source /db/rocm/rvs/current/env.sh && rvs -g     # on an AMD node
+sbatch -w node6100-c1 benchmark/mi355x_benchmark.sbatch
+sbatch --export=ALL,BENCH=hipblaslt,DURATION=600 benchmark/mi355x_benchmark.sbatch
+```
 
 ## Options
 

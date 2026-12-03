@@ -28,16 +28,32 @@ __version__ = "1.1.0+orcd"
 # number of seconds between measurements
 SAMPLING_PERIOD = c.SAMPLING_PERIOD
 
-# Detailed GPU metrics (NVML names) that the AMD GPU exporter
-# (amd_gpu_exporter/) also provides, with the same units. The others
-# (SM, tensor, NVLink, ...) have no AMD equivalent and are left out of the
-# report of an AMD GPU job.
+# Detailed GPU metrics (NVML names) for AMD GPUs, as PromQL expressions in
+# the units of the NVML metric. Each metric name is followed by <sel>.
+#
+# From the AMD GPU exporter (amd_gpu_exporter/), whose series are joined
+# with the job like the NVIDIA ones. NVLink is XGMI on AMD GPUs, and PCIe
+# traffic is only known for both directions together (pcie_total_per_sec).
 AMD_GPU_METRICS = {
-    "duty_cycle":             "amd_gpu_duty_cycle",
-    "memory_used_bytes":      "amd_gpu_memory_used_bytes",
-    "memory_total_bytes":     "amd_gpu_memory_total_bytes",
-    "temperature_celsius":    "amd_gpu_temperature_celsius",
-    "power_usage_milliwatts": "amd_gpu_power_usage_milliwatts",
+    "duty_cycle":              "amd_gpu_duty_cycle<sel>",
+    "memory_used_bytes":       "amd_gpu_memory_used_bytes<sel>",
+    "memory_total_bytes":      "amd_gpu_memory_total_bytes<sel>",
+    "temperature_celsius":     "amd_gpu_temperature_celsius<sel>",
+    "power_usage_milliwatts":  "amd_gpu_power_usage_milliwatts<sel>",
+    "dram_bw_util_percent":    "amd_gpu_memory_activity_percent<sel> / 100",
+    "pcie_total_per_sec":      "amd_gpu_pcie_total_per_sec<sel>",
+    "nvlink_total_rx_per_sec": "amd_gpu_xgmi_rx_per_sec<sel>",
+    "nvlink_total_tx_per_sec": "amd_gpu_xgmi_tx_per_sec<sel>",
+}
+# From the hardware counters read by the AMD Device Metrics Exporter with
+# its profiler metrics on (amd_gpu_exporter/device_metrics/). Its series
+# carry the job in the label job_id and the GPU in gpu_id. The SM column is
+# the fraction of time the SIMDs were busy, the closest AMD counter to the
+# NVIDIA "SM active".
+AMD_PROFILER_METRICS = {
+    "sm_util_percent":         "gpu_prof_simd_utilization<sel>",
+    "sm_occupancy_percent":    "gpu_prof_occupancy_percent<sel> / 100",
+    "any_tensor_util_percent": "gpu_prof_tensor_active_percent<sel> / 100",
 }
 
 # conversion factors
@@ -628,15 +644,23 @@ class Jobstats:
             metrics["nvlink_total_tx_per_sec"] = "DCGM_FI_PROF_NVLINK_TX_BYTES"
             metrics["temperature_celsius"]     = "DCGM_FI_DEV_GPU_TEMP"
             metrics["power_usage_milliwatts"]  = "DCGM_FI_DEV_POWER_USAGE"
-        if metric not in metrics:
+        amd = c.GPU_METRICS_EXPORTER == "NVML"
+        if metric not in metrics and not (amd and metric in AMD_GPU_METRICS):
             self.error(f"{metric} is not valid for exporter {c.GPU_METRICS_EXPORTER}.")
         # ">= 0" drops the samples that are NaN (none of these metrics can be
         # negative). The exporter now and then reports NaN for a metric and a
         # single NaN sample would turn the average over the whole job into NaN.
-        expr = metrics[metric] + "<sel> >= 0"
-        if c.GPU_METRICS_EXPORTER == "NVML" and metric in AMD_GPU_METRICS:
-            expr += " or " + AMD_GPU_METRICS[metric] + "<sel> >= 0"
-        return Jobstats.gpu_query_string(op, expr)
+        parts = []
+        if metric in metrics:
+            parts.append(metrics[metric] + "<sel> >= 0")
+        if amd and metric in AMD_GPU_METRICS:
+            parts.append("(" + AMD_GPU_METRICS[metric] + ") >= 0")
+        query = Jobstats.gpu_query_string(op, " or ".join(parts))
+        if amd and metric in AMD_PROFILER_METRICS:
+            expr = AMD_PROFILER_METRICS[metric].replace("<sel>", "{{job_id='{jobid}'}}")
+            query += " or " + op + "((label_replace((" + expr + ") >= 0, " \
+                     '"minor_number", "$1", "gpu_id", "(.*)"))[{diff}s:])'
+        return query
 
     # Query Prometheus for the job. With no arguments all of the metrics are
     # fetched, otherwise only the named ones (e.g., "used_memory", "cpus",

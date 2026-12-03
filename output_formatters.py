@@ -457,7 +457,7 @@ class ClassicOutput(BaseFormatter):
             return f"{round(value)}W" if compact else f"{round(value)} W"
         if "temperature" in gm.metric:
             return f"{round(value)}" + _if_encodable("\u00B0C", "C")
-        if "rx" in gm.metric or "tx" in gm.metric:
+        if "per_sec" in gm.metric:
             if compact:
                 return self.human_bytes(round(value), 0, spaces=" ") + "/s"
             return self.human_bytes(value, spaces=" ") + "/s"

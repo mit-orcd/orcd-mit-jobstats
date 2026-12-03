@@ -52,6 +52,8 @@ INFO_LABELS = ("ordinal", "minor_number", "uuid", "name", "bdf", "render_node",
                "hip_id", "compute_partition", "memory_partition")
 
 MIB = 1024 * 1024
+KB = 1024
+GB = 1000 ** 3
 
 log = logging.getLogger("amd_gpu_exporter")
 amdsmi = None  # module, set by load_amdsmi()
@@ -218,6 +220,8 @@ class Collector(object):
         self.lock = threading.Lock()
         self.initialised = False
         self.gpus = None
+        # GPU -> (time, bytes read, bytes written) over XGMI at the last scrape
+        self.xgmi_last = {}
 
     def _init(self):
         if not self.initialised:
@@ -334,6 +338,9 @@ class Collector(object):
             if info:
                 m.add("clock", "Clock speed in MHz", lbl + (("type", clk_name),), info.get("clk"))
 
+        if hasattr(amdsmi, "amdsmi_get_gpu_metrics_info"):
+            self._collect_traffic(m, gpu, lbl, call(amdsmi.amdsmi_get_gpu_metrics_info) or {})
+
         ecc = call(amdsmi.amdsmi_get_gpu_total_ecc_count) or {}
         for key, err in (("correctable_count", "corrected"),
                          ("uncorrectable_count", "uncorrected"),
@@ -342,6 +349,41 @@ class Collector(object):
                   tuple(zip(ECC_LABELS, (gpu.ordinal, gpu.minor, gpu.uuid, gpu.name,
                                          err, "volatile"))), ecc.get(key))
 
+        self._report_errors(m, base, errors)
+
+    def _collect_traffic(self, m, gpu, lbl, metrics):
+        """PCIe and XGMI (the AMD counterpart of NVLink) traffic, from the
+        GPU metrics table of the driver (MI300 and later)."""
+        pcie = number(metrics.get("pcie_bandwidth_inst"))
+        m.add("pcie_total_per_sec", "PCIe bandwidth used by the GPU, both directions, "
+              "in bytes per second (the driver reports whole GB/s)", lbl,
+              None if pcie is None else pcie * GB)
+
+        def total(key):
+            links = metrics.get(key)
+            if not isinstance(links, (list, tuple)):
+                links = [links]
+            values = [number(v) for v in links]
+            values = [v for v in values if v is not None]
+            return sum(values) * KB if values else None
+
+        read, written = total("xgmi_read_data_acc"), total("xgmi_write_data_acc")
+        if read is None or written is None:
+            return
+        key = (gpu.bdf, gpu.instance)
+        now = time.time()
+        last = self.xgmi_last.get(key)
+        self.xgmi_last[key] = (now, read, written)
+        if last is None or now - last[0] < 1:
+            return
+        seconds = now - last[0]
+        if read >= last[1] and written >= last[2]:
+            m.add("xgmi_rx_per_sec", "Data received by the GPU over XGMI since the previous "
+                  "scrape, in bytes per second", lbl, (read - last[1]) / seconds)
+            m.add("xgmi_tx_per_sec", "Data sent by the GPU over XGMI since the previous "
+                  "scrape, in bytes per second", lbl, (written - last[2]) / seconds)
+
+    def _report_errors(self, m, base, errors):
         # Metrics a GPU does not support (fan on passively cooled boards, ECC
         # with RAS off, ...) fail with "not supported"; report other errors.
         not_supported = getattr(getattr(amdsmi, "AmdSmiStatus", None), "NOT_SUPPORTED", 2)
