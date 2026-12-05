@@ -1,0 +1,291 @@
+---
+# Deploy the two exporters that jobstats uses on AMD GPU nodes:
+#
+#   amd-gpu-exporter             port 9445  amd_gpu_exporter.py (this repo)
+#   amd-device-metrics-exporter  port 9446  AMD's Device Metrics Exporter,
+#                                           its container image run with
+#                                           Apptainer
+#
+# Run from a checkout of this repo (the files are taken from ../):
+#
+#   ansible-playbook -i inventory.ini deploy_amd_exporters.yml --check --diff
+#   ansible-playbook -i inventory.ini deploy_amd_exporters.yml
+#   ansible-playbook -i inventory.ini deploy_amd_exporters.yml --tags amd_gpu_exporter
+#   ansible-playbook -i inventory.ini deploy_amd_exporters.yml --limit node6100-c1
+#
+# See "Deploy with Ansible" in ../README.md.
+
+- name: Exporters for jobstats on AMD GPU nodes
+  hosts: amd_gpu_nodes
+  become: true
+  gather_facts: false
+  vars:
+    amd_src: "{{ playbook_dir }}/.."
+    # Second exporter (SM, OCC, TC and the Ops columns). Set to false, for
+    # all nodes or per host, to deploy only amd-gpu-exporter.
+    amd_dme_enabled: true
+    amd_dme_image: docker://rocm/device-metrics-exporter
+    amd_dme_version: v1.5.4
+    amd_dme_slurm_url: https://raw.githubusercontent.com/ROCm/device-metrics-exporter/main/debian/usr/local/etc/metrics/slurm
+    # Directories of the Slurm prolog.d and epilog.d on the nodes. When set,
+    # amd_dme_helper.sh is installed there (it gives the series of the
+    # second exporter their job_id label).
+    slurm_prolog_dir: ""
+    slurm_epilog_dir: ""
+
+  # In check mode on a new node the units are not there yet, so errors of
+  # the systemd tasks are ignored in check mode.
+  handlers:
+    - name: Restart amd-gpu-exporter
+      ansible.builtin.systemd:
+        name: amd-gpu-exporter
+        state: restarted
+        daemon_reload: true
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: Restart amd-device-metrics-exporter
+      ansible.builtin.systemd:
+        name: amd-device-metrics-exporter
+        state: restarted
+        daemon_reload: true
+      ignore_errors: "{{ ansible_check_mode }}"
+
+  tasks:
+    # ---- amd-gpu-exporter (port 9445) ----
+    - name: Create the directory of amd-gpu-exporter
+      ansible.builtin.file:
+        path: /opt/amd-gpu-exporter
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      tags: amd_gpu_exporter
+
+    - name: Install amd_gpu_exporter.py
+      ansible.builtin.copy:
+        src: "{{ amd_src }}/amd_gpu_exporter.py"
+        dest: /opt/amd-gpu-exporter/amd_gpu_exporter.py
+        owner: root
+        group: root
+        mode: "0755"
+      notify: Restart amd-gpu-exporter
+      tags: amd_gpu_exporter
+
+    - name: Check that the exporter finds amdsmi and the GPUs
+      ansible.builtin.command: /usr/bin/python3 /opt/amd-gpu-exporter/amd_gpu_exporter.py --once
+      register: amd_once
+      changed_when: false
+      failed_when: amd_once.rc != 0 or 'amd_gpu_up 1' not in amd_once.stdout
+      when: not ansible_check_mode
+      tags: amd_gpu_exporter
+
+    - name: Install the unit of amd-gpu-exporter
+      ansible.builtin.copy:
+        src: "{{ amd_src }}/amd-gpu-exporter.service"
+        dest: /etc/systemd/system/amd-gpu-exporter.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart amd-gpu-exporter
+      tags: amd_gpu_exporter
+
+    - name: Enable and start amd-gpu-exporter
+      ansible.builtin.systemd:
+        name: amd-gpu-exporter
+        enabled: true
+        state: started
+        daemon_reload: true
+      ignore_errors: "{{ ansible_check_mode }}"
+      tags: amd_gpu_exporter
+
+    # ---- amd-device-metrics-exporter (port 9446) ----
+    - name: Check for Apptainer
+      ansible.builtin.stat:
+        path: /usr/bin/apptainer
+      register: amd_apptainer
+      when: amd_dme_enabled | bool
+      tags: amd_dme
+
+    - name: Stop when Apptainer is missing
+      ansible.builtin.assert:
+        that: amd_apptainer.stat.exists
+        fail_msg: >-
+          /usr/bin/apptainer not found. The Device Metrics Exporter is run
+          with Apptainer; install it or set amd_dme_enabled=false.
+      when: amd_dme_enabled | bool
+      tags: amd_dme
+
+    - name: Create the directories of the Device Metrics Exporter
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - /etc/amd-device-metrics
+        - /opt/amd-device-metrics
+      when: amd_dme_enabled | bool
+      tags: amd_dme
+
+    - name: Install the config of the Device Metrics Exporter
+      ansible.builtin.copy:
+        src: "{{ amd_src }}/device_metrics/config.json"
+        dest: /etc/amd-device-metrics/config.json
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart amd-device-metrics-exporter
+      when: amd_dme_enabled | bool
+      tags: amd_dme
+
+    - name: Read the version of the unpacked image
+      ansible.builtin.command: cat /opt/amd-device-metrics/image-version
+      register: amd_dme_installed
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: amd_dme_enabled | bool
+      tags: amd_dme
+
+    # The image is unpacked next to the one in use and swapped in only when
+    # the download worked, so a failed download leaves the service running.
+    - name: Unpack the image of the Device Metrics Exporter
+      ansible.builtin.shell: |
+        set -e
+        cd /opt/amd-device-metrics
+        rm -rf rootfs.new
+        /usr/bin/apptainer build --sandbox rootfs.new {{ amd_dme_image }}:{{ amd_dme_version }}
+        systemctl stop amd-device-metrics-exporter 2>/dev/null || true
+        rm -rf rootfs
+        mv rootfs.new rootfs
+        echo {{ amd_dme_version }} > image-version
+      when:
+        - amd_dme_enabled | bool
+        - amd_dme_installed.stdout | default('') | trim != amd_dme_version
+      changed_when: true
+      notify: Restart amd-device-metrics-exporter
+      tags: amd_dme
+
+    - name: Install the unit of the Device Metrics Exporter
+      ansible.builtin.copy:
+        src: "{{ amd_src }}/device_metrics/amd-device-metrics-exporter.service"
+        dest: /etc/systemd/system/amd-device-metrics-exporter.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart amd-device-metrics-exporter
+      when: amd_dme_enabled | bool
+      tags: amd_dme
+
+    - name: Enable and start the Device Metrics Exporter
+      ansible.builtin.systemd:
+        name: amd-device-metrics-exporter
+        enabled: true
+        state: started
+        daemon_reload: true
+      ignore_errors: "{{ ansible_check_mode }}"
+      when: amd_dme_enabled | bool
+      tags: amd_dme
+
+    # ---- job labels of the Device Metrics Exporter ----
+    # AMD's Slurm scripts, where amd_dme_helper.sh looks for them (/db is
+    # shared by the nodes). They are downloaded only when missing.
+    - name: Create the directory of AMD's Slurm scripts
+      ansible.builtin.file:
+        path: /db/amd-device-metrics
+        state: directory
+        mode: "0755"
+      when: amd_dme_enabled | bool
+      tags: amd_dme
+
+    - name: Download AMD's Slurm scripts
+      ansible.builtin.get_url:
+        url: "{{ amd_dme_slurm_url }}/{{ item }}"
+        dest: "/db/amd-device-metrics/{{ item }}"
+        mode: "0755"
+      loop:
+        - slurm-prolog.sh
+        - slurm-epilog.sh
+      when: amd_dme_enabled | bool
+      tags: amd_dme
+
+    - name: Install amd_dme_helper.sh in the Slurm prolog.d
+      ansible.builtin.copy:
+        src: "{{ amd_src }}/slurm/prolog.d/amd_dme_helper.sh"
+        dest: "{{ slurm_prolog_dir }}/amd_dme_helper.sh"
+        owner: root
+        group: root
+        mode: "0755"
+      when:
+        - amd_dme_enabled | bool
+        - slurm_prolog_dir | length > 0
+      tags: slurm_scripts
+
+    - name: Install amd_dme_helper.sh in the Slurm epilog.d
+      ansible.builtin.copy:
+        src: "{{ amd_src }}/slurm/epilog.d/amd_dme_helper.sh"
+        dest: "{{ slurm_epilog_dir }}/amd_dme_helper.sh"
+        owner: root
+        group: root
+        mode: "0755"
+      when:
+        - amd_dme_enabled | bool
+        - slurm_epilog_dir | length > 0
+      tags: slurm_scripts
+
+    # ---- checks ----
+    - name: Restart the changed exporters now
+      ansible.builtin.meta: flush_handlers
+      tags: always
+
+    - name: Check the metrics of amd-gpu-exporter
+      ansible.builtin.uri:
+        url: http://localhost:9445/metrics
+        return_content: true
+      register: amd_metrics
+      until: amd_metrics.status == 200 and 'amd_gpu_up 1' in amd_metrics.content
+      retries: 6
+      delay: 5
+      when: not ansible_check_mode
+      tags: amd_gpu_exporter
+
+    # The image waits 10 seconds before it starts its server.
+    - name: Check the metrics of the Device Metrics Exporter
+      ansible.builtin.uri:
+        url: http://localhost:9446/metrics
+        return_content: true
+      register: amd_dme_metrics
+      until: amd_dme_metrics.status == 200 and 'gpu_prof_' in amd_dme_metrics.content
+      retries: 12
+      delay: 10
+      when:
+        - amd_dme_enabled | bool
+        - not ansible_check_mode
+      tags: amd_dme
+
+# Port 9445 needs nothing here: the target sync on the Prometheus server adds
+# the node to gpu_targets.yml once the port answers. Port 9446 has its own
+# targets file, written from the inventory. This play is skipped when the
+# inventory has no group "prometheus".
+- name: Prometheus targets of the Device Metrics Exporter
+  hosts: prometheus
+  become: true
+  gather_facts: false
+  vars:
+    prometheus_targets_dir: /db/prometheus/targets
+    prometheus_target_suffix: .inband
+  tasks:
+    - name: Write amd_dme_targets.yml
+      ansible.builtin.copy:
+        dest: "{{ prometheus_targets_dir }}/amd_dme_targets.yml"
+        mode: "0644"
+        content: |
+          # Written by Ansible (orcd-mit-jobstats, amd_gpu_exporter/ansible).
+          - targets:
+          {% for host in groups['amd_gpu_nodes'] | default([]) | sort %}
+          {% if hostvars[host].amd_dme_enabled | default(true) | bool %}
+              - '{{ host.split('.')[0] }}{{ prometheus_target_suffix }}:9446'
+          {% endif %}
+          {% endfor %}
+      tags: prometheus

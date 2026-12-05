@@ -76,7 +76,8 @@ SLURM_ARCHIVE_CONF = "/home/systems/slurm/archive/etc/slurm"
 ##                                                                            ##
 ##  metric:       sm_util_percent, sm_occupancy_percent,                      ##
 ##                any_tensor_util_percent, integer_util, fp16_util_percent,   ##
-##                fp32_util_percent, fp64_util_percent, dram_bw_util_percent, ##
+##                fp32_util_percent, fp64_util_percent, ops16_share,          ##
+##                ops32_share, ops64_share (AMD only), dram_bw_util_percent,  ##
 ##                duty_cycle, memory_used_bytes, power_usage_milliwatts,      ##
 ##                temperature_celsius, pcie_rx_per_sec, pcie_tx_per_sec,      ##
 ##                pcie_total_per_sec (AMD only), nvlink_total_rx_per_sec,     ##
@@ -138,6 +139,15 @@ GPU_METRICS["FP64 Max"] = {"metric": "fp64_util_percent",
                            "show_per_gpu": True,
                            "write_to_db": True,
                            "long_name": "FP64 (max) utilization"}
+# AMD GPUs count operations instead of measuring the FP utilization: the
+# share of the 16-, 32- and 64-bit operations in all operations of the job
+for _bits in ("16", "32", "64"):
+    GPU_METRICS[f"{_bits}-bit Ops"] = {"metric": f"ops{_bits}_share",
+                                       "operation": "avg_over_time",
+                                       "show_overall": False,
+                                       "show_per_gpu": True,
+                                       "write_to_db": True,
+                                       "long_name": f"Share of {_bits}-bit operations"}
 GPU_METRICS["DRAM BW"] = {"metric": "dram_bw_util_percent",
                           "operation": "avg_over_time",
                           "show_overall": True,

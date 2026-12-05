@@ -53,7 +53,10 @@ INFO_LABELS = ("ordinal", "minor_number", "uuid", "name", "bdf", "render_node",
 
 MIB = 1024 * 1024
 KB = 1024
-GB = 1000 ** 3
+# pcie_bandwidth_inst is documented as GB/s, but amd-smi shows the same
+# number as Mb/s, and the values seen on MI355X (1000-3000 under load) are
+# far above what a PCIe link carries in GB/s. Follow amd-smi.
+MBIT = 1000 ** 2 // 8   # bytes per second in one Mb/s
 
 log = logging.getLogger("amd_gpu_exporter")
 amdsmi = None  # module, set by load_amdsmi()
@@ -356,8 +359,8 @@ class Collector(object):
         GPU metrics table of the driver (MI300 and later)."""
         pcie = number(metrics.get("pcie_bandwidth_inst"))
         m.add("pcie_total_per_sec", "PCIe bandwidth used by the GPU, both directions, "
-              "in bytes per second (the driver reports whole GB/s)", lbl,
-              None if pcie is None else pcie * GB)
+              "in bytes per second (the driver reports whole Mb/s)", lbl,
+              None if pcie is None else pcie * MBIT)
 
         def total(key):
             links = metrics.get(key)

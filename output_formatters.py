@@ -464,7 +464,7 @@ class ClassicOutput(BaseFormatter):
         if "bytes" in gm.metric:
             return self.human_bytes(value)
         if compact:
-            if any(x in gm.metric for x in ("sm", "occup", "dram")):
+            if any(x in gm.metric for x in ("sm", "occup", "dram", "share")):
                 return f"{round(value)}%"
             if any(x in gm.metric for x in ("duty", "tensor", "fp", "integer")):
                 return f"{round(value, 1)}%"

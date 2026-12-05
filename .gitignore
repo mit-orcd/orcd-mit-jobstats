@@ -2,3 +2,5 @@
 /_to_delete/
 # scratch notes
 /autodeploy/x
+# local Ansible inventory (copied from inventory.example.ini)
+/amd_gpu_exporter/ansible/inventory.ini

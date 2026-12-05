@@ -18,6 +18,19 @@ the exporter on the NVIDIA nodes:
 
 `jobstats.py` queries both prefixes, so no setting changes are needed.
 
+An AMD node runs up to two exporters. Port 9445 is the same port the NVIDIA
+exporter uses on the NVIDIA nodes; a node runs one or the other, so they do
+not clash, and the port must stay 9445 for the target sync and `autodeploy/`.
+
+| Exporter | Service | Port | Metrics | In the `jobstats` report |
+|----------|---------|------|---------|--------------------------|
+| `amd_gpu_exporter.py` (this directory) | `amd-gpu-exporter` | 9445 | `amd_gpu_*` | GPU utilization and memory, DRAM BW, Power, Temp, PCIe, XGMI |
+| AMD Device Metrics Exporter (optional) | `amd-device-metrics-exporter` | 9446 | `gpu_prof_*` | SM, OCC, TC, 16/32/64-bit Ops |
+
+To set up a node, use the [Ansible playbook](#deploy-with-ansible) or the
+steps by hand ([first exporter](#install-by-hand-on-one-node),
+[second exporter](#amd-device-metrics-exporter-sm-occ-tc-ops)).
+
 Data comes from the AMD SMI library through its Python package `amdsmi`,
 which ROCm installs and the `amd-smi` command uses. The exporter is one
 Python file (Python 3.6+, stdlib + `amdsmi`).
@@ -31,8 +44,10 @@ Python file (Python 3.6+, stdlib + `amdsmi`).
   work on AMD nodes (see below), so they can replace the upstream ones on
   every GPU node.
 - `device_metrics/`, `slurm/*/amd_dme_helper.sh` — optional AMD Device
-  Metrics Exporter for the SM, occupancy and matrix core columns (see
-  [below](#amd-device-metrics-exporter-sm-occ-tc))
+  Metrics Exporter for the SM, occupancy, matrix core and Ops columns (see
+  [below](#amd-device-metrics-exporter-sm-occ-tc-ops))
+- `ansible/` — playbook that deploys both exporters (see
+  [Deploy with Ansible](#deploy-with-ansible))
 - `benchmark/` — MI355X benchmark job and shared RVS install
 
 ## Metrics
@@ -52,7 +67,7 @@ Python file (Python 3.6+, stdlib + `amdsmi`).
 | `amd_gpu_last_error` | AMD SMI status | a call failed this scrape (not for "not supported") | `nvidia_gpu_last_error` |
 | `amd_gpu_num_devices`, `amd_gpu_up` | | number of GPUs; 0 if AMD SMI fails | `nvidia_gpu_num_devices` |
 | `amd_gpu_info{bdf,render_node,hip_id,...}` | 1 | identity of each GPU, for checking the index mapping | — |
-| `amd_gpu_pcie_total_per_sec` | bytes/s | PCIe bandwidth, both directions (driver reports whole GB/s) | `nvidia_gpu_pcie_rx/tx_per_sec` |
+| `amd_gpu_pcie_total_per_sec` | bytes/s | PCIe bandwidth, both directions (driver reports whole Mb/s, as `amd-smi` shows it; AMD's API docs say GB/s) | `nvidia_gpu_pcie_rx/tx_per_sec` |
 | `amd_gpu_xgmi_rx_per_sec`, `amd_gpu_xgmi_tx_per_sec` | bytes/s | XGMI data read/written, all links, since the previous scrape | `nvidia_gpu_nvlink_total_rx/tx_per_sec` |
 
 The XGMI rates appear from the second scrape on.
@@ -71,13 +86,18 @@ GPU metrics of `config.py` (`GPU_METRICS`) come from:
 | Power, Temp | this exporter |
 | PCIe Total | `amd_gpu_pcie_total_per_sec` (AMD only; AMD has no received/sent split) |
 | NVLink Recv/Sent | XGMI, `amd_gpu_xgmi_rx/tx_per_sec` |
-| INT, FP16, FP32, FP64 | not available yet (see below) |
+| 16-bit Ops, 32-bit Ops, 64-bit Ops | share of `gpu_prof_total_16/32/64_ops` in all operations of the job (AMD only, Device Metrics Exporter; see below) |
+| INT, FP16, FP32, FP64 | not available on AMD GPUs |
 
 Columns without data for a job are left out of its report, so without the
 Device Metrics Exporter an AMD job shows DRAM BW, Power, Temp and the
 traffic table.
 
-### AMD Device Metrics Exporter (SM, OCC, TC)
+The columns need `jobstats.py`, `config.py` and `output_formatters.py` of
+this repo on the hosts that run `jobstats` (admin001, and slurm003, where
+the Slurm epilog stores the summary of each job).
+
+### AMD Device Metrics Exporter (SM, OCC, TC, Ops)
 
 These come from hardware performance counters, which the AMD SMI library
 does not read. AMD's [Device Metrics Exporter](https://instinct.docs.amd.com/projects/device-metrics-exporter/en/latest/)
@@ -92,7 +112,8 @@ Caveats:
   (`rocprofv3`, `rocprof-compute`); set `"ProfilerMetrics": {"all": false}`
   in the config on such nodes (reloaded within a minute).
 - On MI355X (gfx950) the counters read 0 with builds before AMD's fix of
-  April 2026; check that `gpu_prof_simd_utilization` is above 0 under load.
+  April 2026. Image v1.5.4 works on node6100-c1. On an idle GPU all
+  `gpu_prof_*` values are 0, so check them while a job runs.
 - `jobstats` takes the GPU of each series from `gpu_id` (the `amd-smi`
   index). It matches `minor_number` when the render-node order equals the
   `amd-smi` order, as on node6100-c1 (compare the exporter's startup log).
@@ -100,17 +121,22 @@ Caveats:
 Files in `device_metrics/` and `slurm/`:
 
 - `config.json` — only the profiler fields, port 9446, profiler on
-- `amd-device-metrics-exporter.service` — runs AMD's container with podman
+- `amd-device-metrics-exporter.service` — runs AMD's container image with
+  Apptainer
 - `slurm/prolog.d/amd_dme_helper.sh`, `slurm/epilog.d/amd_dme_helper.sh` —
   run AMD's Slurm scripts, only on nodes where `/var/run/exporter` exists,
   so they can go into the `prolog.d`/`epilog.d` shared by all nodes
 
-Install on an AMD node, as root (podman; AMD also ships an Ubuntu package,
-`amdgpu-exporter`, which puts its Slurm scripts in
-`/usr/local/etc/metrics/slurm/`):
+Install on an AMD node, as root. AMD ships the exporter as a container
+image and as an Ubuntu package (`amdgpu-exporter`, which puts its Slurm
+scripts in `/usr/local/etc/metrics/slurm/`). The nodes are Rocky 8
+systemd-nspawn containers without podman, so the image is unpacked into a
+directory and run with Apptainer:
 
 ```bash
-mkdir -p /etc/amd-device-metrics /db/amd-device-metrics
+mkdir -p /etc/amd-device-metrics /db/amd-device-metrics /opt/amd-device-metrics
+apptainer build --sandbox /opt/amd-device-metrics/rootfs \
+    docker://rocm/device-metrics-exporter:v1.5.4
 cp device_metrics/config.json /etc/amd-device-metrics/
 R=https://raw.githubusercontent.com/ROCm/device-metrics-exporter/main/debian/usr/local/etc/metrics/slurm
 curl -fsSL -o /db/amd-device-metrics/slurm-prolog.sh $R/slurm-prolog.sh
@@ -121,8 +147,27 @@ systemctl daemon-reload && systemctl enable --now amd-device-metrics-exporter
 curl -s localhost:9446/metrics | grep '^gpu_prof_' | head
 ```
 
+The image tag must exist on
+[Docker Hub](https://hub.docker.com/r/rocm/device-metrics-exporter/tags);
+the node needs access to docker.io for the build. The image waits 10
+seconds before its server answers. Copy the files to the node (`scp`)
+instead of pasting them into an editor.
+
 Then put the two `amd_dme_helper.sh` scripts into the cluster's
-`prolog.d` and `epilog.d`, and add a scrape job on core025 (a separate
+`prolog.d` and `epilog.d`, next to `gpustats_helper.sh`. Check while a GPU
+job runs on the node:
+
+```bash
+ls /run/exporter/                    # one file per GPU of the job
+curl -s localhost:9446/metrics | grep '^gpu_prof_' | grep 'gpu_id="0"' \
+  | awk '$NF != 0' | sed 's/{[^}]*job_id="\([0-9]*\)"[^}]*}/ job=\1/'
+```
+
+The values must be above 0 and carry the job. An empty `/run/exporter/`
+during a job means the prolog script did not run or does not find AMD's
+`slurm-prolog.sh`.
+
+Last, add a scrape job on core025 (a separate
 targets file, so the target sync for `gpu_targets.yml` leaves it alone):
 
 ```yaml
@@ -139,11 +184,16 @@ targets file, so the target sync for `gpu_targets.yml` leaves it alone):
 
 ### FP16, FP32, FP64 and INT
 
-AMD has no INT counterpart. For FP, the Device Metrics Exporter gives
-`gpu_prof_total_16_ops`, `_32_ops` and `_64_ops` (numbers of operations,
-not a percentage). The config exports them so their behaviour on MI355X
-can be checked; `jobstats` would then show them as a percentage of the
-GPU's peak rate.
+AMD has no INT counterpart, and no counterpart of the NVIDIA FP columns
+(the percentage of time each floating-point pipeline was active). The
+Device Metrics Exporter gives `gpu_prof_total_16_ops`, `_32_ops` and
+`_64_ops`: the number of operations of each width in a sampling window,
+with no documented maximum, so they cannot be turned into a utilization.
+
+`jobstats` shows them in three AMD-only columns, `16-bit Ops`,
+`32-bit Ops` and `64-bit Ops`: the share of each width in all the
+operations the GPU ran during the job (the three add up to 100%). They
+tell which precision a code mostly runs in, not how busy the GPU was.
 
 ## GPU index (`minor_number`)
 
@@ -219,15 +269,104 @@ runs today (`scontrol show config | grep -i -E 'prolog|epilog'`):
 3. After a GPU job of a few minutes: `jobstats -d <jobid>` — the GPU queries
    contain `amd_gpu_...` and the report shows GPU utilization and memory.
 
-## Deployment to more nodes
+## Deploy with Ansible
+
+`ansible/deploy_amd_exporters.yml` sets up both exporters on the nodes of
+the inventory group `amd_gpu_nodes`. It installs the files of this
+directory, so run it from a checkout of the repo.
+
+| Exporter | Port | The playbook installs |
+|----------|------|-----------------------|
+| `amd-gpu-exporter` | 9445 | `/opt/amd-gpu-exporter/amd_gpu_exporter.py`, the systemd unit |
+| `amd-device-metrics-exporter` | 9446 | `/etc/amd-device-metrics/config.json`, AMD's image unpacked in `/opt/amd-device-metrics/rootfs`, the systemd unit, AMD's Slurm scripts in `/db/amd-device-metrics/` |
+
+The nodes need ROCm with the `amdsmi` Python package and, for the second
+exporter, `/usr/bin/apptainer` and access to docker.io and
+raw.githubusercontent.com (first run and image upgrades only).
+
+```bash
+cd amd_gpu_exporter/ansible
+cp inventory.example.ini inventory.ini        # list the AMD GPU nodes
+ansible-playbook -i inventory.ini deploy_amd_exporters.yml --check --diff
+ansible-playbook -i inventory.ini deploy_amd_exporters.yml
+```
+
+Each run restarts an exporter only when one of its files changed, and
+fails for a node when an exporter does not work there: the first one must
+list the GPUs (`amd_gpu_exporter.py --once`) and answer on 9445, the second
+must serve `gpu_prof_*` metrics on 9446.
+
+Parts of a run:
+
+| Option | Effect |
+|--------|--------|
+| `--limit node6100-c1` | only this node |
+| `--tags amd_gpu_exporter` | only the exporter on 9445 |
+| `--tags amd_dme` | only the Device Metrics Exporter on 9446 |
+| `--tags slurm_scripts` | only `amd_dme_helper.sh` (needs the two directories below) |
+| `--tags prometheus` | only the targets file on the Prometheus server |
+
+Variables, set in the inventory or with `-e`:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `amd_dme_enabled` | `true` | `false` (for all nodes or one host) deploys only the exporter on 9445 |
+| `amd_dme_version` | `v1.5.4` | tag of `rocm/device-metrics-exporter`; a new value unpacks the new image and restarts the service |
+| `slurm_prolog_dir`, `slurm_epilog_dir` | empty | the `prolog.d` and `epilog.d` directories on the nodes; when set, `amd_dme_helper.sh` is installed there |
+| `prometheus_targets_dir` | `/db/prometheus/targets` | where `amd_dme_targets.yml` is written |
+
+A new image is unpacked next to the one in use and swapped in only after
+the download worked. The unpacked version is recorded in
+`/opt/amd-device-metrics/image-version`.
+
+With a group `prometheus` in the inventory (core025), the playbook also
+writes `amd_dme_targets.yml` with every node of `amd_gpu_nodes` that has
+the second exporter. It replaces the whole file. Leave the group out to
+keep editing the file by hand.
+
+Not done by the playbook:
+
+- `gpustats_helper.sh` in the cluster's `prolog.d`/`epilog.d` (see
+  [Slurm prolog/epilog](#slurm-prologepilog)); every GPU node needs it.
+- The `amd_device_metrics` scrape job in the Prometheus configuration on
+  core025 (once, see [above](#amd-device-metrics-exporter-sm-occ-tc-ops)).
+- Port 9445 in `gpu_targets.yml`: the target sync on core025 adds the node
+  within an hour of the port answering.
+- The `jobstats` files on admin001 and slurm003.
+
+node6100-c1 was set up by hand. There the first run switches the service
+from the script in `/db/amd-gpu-exporter/` to the copy in
+`/opt/amd-gpu-exporter/` (the unit of this repo) and unpacks the image
+again. To keep the image that is there, record its version before the run:
+
+```bash
+echo v1.5.4 > /opt/amd-device-metrics/image-version
+```
+
+### autodeploy
 
 The automation in `autodeploy/` deploys the NVIDIA exporter with salt to
 every node with `gpu` GRES whose port 9445 does not answer yet. Once this
 exporter runs on an AMD node, port 9445 answers and admin001 records the
 node as deployed without running salt. An AMD node on RHEL/Rocky without
-this exporter would still be sent the NVIDIA salt state; a salt state for
-this exporter (and telling AMD from NVIDIA GPU nodes in `autodeploy/`) is
-still to be done. See `autodeploy/PLAN-amd-gpu-exporter.md`.
+this exporter would still be sent the NVIDIA salt state, so run the
+playbook on a new AMD node before admin001 gets to it. Telling AMD from
+NVIDIA GPU nodes in `autodeploy/` is still to be done; see
+`autodeploy/PLAN-amd-gpu-exporter.md`.
+
+## Troubleshooting
+
+| Symptom | Cause |
+|---------|-------|
+| `systemctl enable` says `Invalid argument`, the journal `Missing '='` | The unit file was damaged when pasted (e.g. `Unit]` in line 1). Copy it with `scp`. |
+| `Failed at step EXEC spawning /usr/bin/podman` | An old unit of the Device Metrics Exporter; install the one of this repo, which uses Apptainer. |
+| `MANIFEST_UNKNOWN` from `apptainer build` | The image tag does not exist on Docker Hub. |
+| Port 9446 answers but every `gpu_prof_*` value is 0 and `job_id=""` | No job is running on the GPUs. Check again during a job. |
+| `job_id=""` during a job | `/run/exporter/` is empty: `amd_dme_helper.sh` is not in the `prolog.d`, or AMD's `slurm-prolog.sh` is not in `/db/amd-device-metrics/`. |
+| Nothing listens on 9446, or the exporter listens on 5000 | The service is not running (`journalctl -u amd-device-metrics-exporter`), or `/etc/amd-device-metrics/config.json` is missing or not valid JSON. |
+| `jobstats` shows no GPU data for an AMD job | Port 9445 does not answer on the node, or the node is not in `gpu_targets.yml`. `amd_gpu_exporter.py` must listen on 9445, not 9446. |
+| SM, OCC, TC or the Ops columns are missing | The node is not in `amd_dme_targets.yml`, the `amd_device_metrics` scrape job is missing, or `jobstats` is an older version. `jobstats -d <jobid>` prints the queries. |
+| PCIe Total of tens of GB/s or more | An exporter from before the unit fix (the driver value is Mb/s). Samples already stored keep the old values. |
 
 ## Benchmark
 

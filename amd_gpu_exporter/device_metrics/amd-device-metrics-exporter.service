@@ -2,18 +2,21 @@
 Description=AMD Device Metrics Exporter, GPU hardware counters for jobstats (port 9446)
 After=network-online.target
 Wants=network-online.target
+# AMD's container image, unpacked with
+#   apptainer build --sandbox /opt/amd-device-metrics/rootfs \
+#       docker://rocm/device-metrics-exporter:v1.5.4
+ConditionPathExists=/opt/amd-device-metrics/rootfs
 
 [Service]
 # /run/exporter holds the job of each GPU, written by the Slurm prolog
 # (slurm/prolog.d/amd_dme_helper.sh); it existing marks the node as set up.
 ExecStartPre=/bin/mkdir -p /run/exporter
-ExecStartPre=-/usr/bin/podman rm -f amd-device-metrics
-# --privileged gives the profiler access to the hardware counters (CAP_PERFMON)
-ExecStart=/usr/bin/podman run --rm --name amd-device-metrics --privileged --network host \
-    --device /dev/dri --device /dev/kfd -v /sys:/sys:ro \
-    -v /etc/amd-device-metrics:/etc/metrics -v /run/exporter:/var/run/exporter \
-    docker.io/rocm/device-metrics-exporter:v1.5.5
-ExecStop=/usr/bin/podman stop -t 10 amd-device-metrics
+# Run as root, apptainer gives the image the node's network, /dev and /sys
+# and all capabilities (the profiler needs CAP_PERFMON). The image starts
+# gpuagent and the exporter; systemd stops both, they are in one cgroup.
+ExecStart=/usr/bin/apptainer run --cleanenv --no-home --writable-tmpfs \
+    -B /etc/amd-device-metrics:/etc/metrics -B /run/exporter:/var/run/exporter \
+    /opt/amd-device-metrics/rootfs
 Restart=always
 RestartSec=30
 

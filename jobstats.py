@@ -55,6 +55,15 @@ AMD_PROFILER_METRICS = {
     "sm_occupancy_percent":    "gpu_prof_occupancy_percent<sel> / 100",
     "any_tensor_util_percent": "gpu_prof_tensor_active_percent<sel> / 100",
 }
+# AMD GPUs have no counterpart of the FP16/FP32/FP64 utilization. The same
+# exporter counts the 16-, 32- and 64-bit operations (per sampling window,
+# with no known maximum). These metrics are the share of each width in all
+# the operations of the job, which needs the operation avg_over_time.
+AMD_OPS_METRICS = {
+    "ops16_share": "gpu_prof_total_16_ops<sel>",
+    "ops32_share": "gpu_prof_total_32_ops<sel>",
+    "ops64_share": "gpu_prof_total_64_ops<sel>",
+}
 
 # conversion factors
 SECONDS_PER_MINUTE = 60
@@ -94,7 +103,7 @@ class DetailedGpuMetric:
         self.long_name    = settings.get("long_name")
         self.is_mig = is_mig
         # these metrics are stored as fractions (0 to 1) and shown as percentages
-        ms = ("sm", "fp16", "fp32", "fp64", "tensor", "integer", "occupancy", "dram")
+        ms = ("sm", "fp16", "fp32", "fp64", "tensor", "integer", "occupancy", "dram", "share")
         self.is_percentage = any(m in self.metric for m in ms)
         if self.is_percentage:
             self.fac = 100
@@ -645,7 +654,8 @@ class Jobstats:
             metrics["temperature_celsius"]     = "DCGM_FI_DEV_GPU_TEMP"
             metrics["power_usage_milliwatts"]  = "DCGM_FI_DEV_POWER_USAGE"
         amd = c.GPU_METRICS_EXPORTER == "NVML"
-        if metric not in metrics and not (amd and metric in AMD_GPU_METRICS):
+        amd_metrics = set(AMD_GPU_METRICS) | set(AMD_PROFILER_METRICS) | set(AMD_OPS_METRICS)
+        if metric not in metrics and not (amd and metric in amd_metrics):
             self.error(f"{metric} is not valid for exporter {c.GPU_METRICS_EXPORTER}.")
         # ">= 0" drops the samples that are NaN (none of these metrics can be
         # negative). The exporter now and then reports NaN for a metric and a
@@ -655,12 +665,29 @@ class Jobstats:
             parts.append(metrics[metric] + "<sel> >= 0")
         if amd and metric in AMD_GPU_METRICS:
             parts.append("(" + AMD_GPU_METRICS[metric] + ") >= 0")
-        query = Jobstats.gpu_query_string(op, " or ".join(parts))
+        queries = []
+        if parts:
+            queries.append(Jobstats.gpu_query_string(op, " or ".join(parts)))
         if amd and metric in AMD_PROFILER_METRICS:
-            expr = AMD_PROFILER_METRICS[metric].replace("<sel>", "{{job_id='{jobid}'}}")
-            query += " or " + op + "((label_replace((" + expr + ") >= 0, " \
-                     '"minor_number", "$1", "gpu_id", "(.*)"))[{diff}s:])'
-        return query
+            queries.append(Jobstats.amd_profiler_query_string(op, AMD_PROFILER_METRICS[metric]))
+        if amd and metric in AMD_OPS_METRICS:
+            ops = {m: Jobstats.amd_profiler_query_string(op, expr)
+                   for m, expr in AMD_OPS_METRICS.items()}
+            # a GPU that ran no operations at all gets 0 for each width
+            queries.append("((" + ops[metric] + " / ((" + " + ".join(ops.values()) + ") > 0))"
+                           " or (" + ops[metric] + " * 0))")
+        return " or ".join(queries)
+
+    @staticmethod
+    def amd_profiler_query_string(op: str, expr: str) -> str:
+        """Return the format string of a query that applies op to the series
+           of the AMD Device Metrics Exporter for the job over its run time.
+           In expr each metric name must be followed by the placeholder <sel>.
+           The GPU index is copied from the label gpu_id to minor_number, the
+           label of the other exporters."""
+        expr = expr.replace("<sel>", "{{job_id='{jobid}'}}")
+        return op + "((label_replace((" + expr + ") >= 0, " \
+               '"minor_number", "$1", "gpu_id", "(.*)"))[{diff}s:])'
 
     # Query Prometheus for the job. With no arguments all of the metrics are
     # fetched, otherwise only the named ones (e.g., "used_memory", "cpus",
